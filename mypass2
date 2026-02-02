@@ -63,9 +63,10 @@ for START in $(seq $START_FROM 1 1999); do
 	  # Test if disk is responding with dd and blockdev
 	  IO_ERROR=0
 	  
-	  # Test 1: Try to read first 4K
-	  if ! dd if=/dev/sdb bs=4096 count=1 of=/dev/null 2>/dev/null; then
-	    echo "dd test failed - disk has I/O errors"
+	  # Test 1: Try to read 4K from start of current chunk
+	  SKIP_BLOCKS=$((START * 1024 * 1024 * 1024 / 4096))
+	  if ! dd if=/dev/sdb bs=4096 count=1 skip=$SKIP_BLOCKS of=/dev/null 2>/dev/null; then
+	    echo "dd test failed at ${START}G - disk has I/O errors"
 	    IO_ERROR=1
 	  fi
 	  
