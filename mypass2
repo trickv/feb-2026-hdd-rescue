@@ -35,7 +35,7 @@ for START in $(seq $START_FROM 1 1999); do
   # Run ddrescue and capture output to a temp file while showing it live
   TEMP_OUTPUT="/tmp/ddrescue_output_$$"
   timeout 40 ddrescue -f -r1 -i ${START}G -s 1G /dev/sdb /dev/sdc rescue.log 2>&1 | tee "$TEMP_OUTPUT"
-  EXIT_CODE=$?
+  EXIT_CODE=${PIPESTATUS[0]}
   echo "DEBUG: ddrescue exited with code $EXIT_CODE"
   
   # Extract rescued amount and average rate from captured output
