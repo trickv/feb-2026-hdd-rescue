@@ -1,0 +1,74 @@
+#!/bin/bash
+
+export HASS_LLAC="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJjNDI2NTZmNTcxOTc0MWNhYmIxYTAwOWMwZDVmOGIxMCIsImlhdCI6MTc2OTkyNDY1NywiZXhwIjoyMDg1Mjg0NjU3fQ.0Vqt-nmZNua_TRXOL2OVa2UC6kY0h0_atMPOgWr02LU"
+# Fast harvest - 10GB chunks, 2 minute timeout per chunk
+# At 100MB/s, 10GB takes ~100 seconds, so 120s timeout gives breathing room
+
+# Parse last log entry to determine where to start
+if [ -f "/root/myfastest.log" ]; then
+  LAST_ENTRY=$(tail -n 1 /root/myfastest.log)
+  if [ ! -z "$LAST_ENTRY" ]; then
+    # Extract the GB number from the last entry (format: "date time 1370G: status")
+    LAST_GB=$(echo "$LAST_ENTRY" | grep -o '[0-9]\+G' | head -1 | sed 's/G//')
+    if [ ! -z "$LAST_GB" ]; then
+      START_FROM=$((LAST_GB + 10))
+      echo "Found last processed block: ${LAST_GB}G, starting from ${START_FROM}G"
+    else
+      echo "Could not parse last entry from log file."
+      echo -n "Enter starting GB position: "
+      read START_FROM
+    fi
+  else
+    echo "Log file is empty."
+    echo -n "Enter starting GB position: "
+    read START_FROM
+  fi
+else
+  echo "No log file found."
+  echo -n "Enter starting GB position: "
+  read START_FROM
+fi
+
+for START in $(seq $START_FROM 10 1990); do
+  echo "=== Trying ${START}G to $((START+10))G ==="
+  timeout 120 ddrescue -f -n -i ${START}G -s 10G /dev/sdb /dev/sdc rescue.log
+  EXIT_CODE=$?
+
+  # Exit code 124 = timeout was hit
+  if [ $EXIT_CODE -eq 124 ]; then
+	  echo "$(date) ${START}G: hit timeout" >> /root/myfastest.log
+	  echo "Timeout hit - checking if disk has I/O errors..."
+	  
+	  # Test if disk is responding with dd and blockdev
+	  IO_ERROR=0
+	  
+	  # Test 1: Try to read first 4K
+	  if ! dd if=/dev/sdb bs=4096 count=1 of=/dev/null 2>/dev/null; then
+	    echo "dd test failed - disk has I/O errors"
+	    IO_ERROR=1
+	  fi
+	  
+	  # Test 2: Try to get disk size
+	  if ! blockdev --getsize64 /dev/sdb >/dev/null 2>&1; then
+	    echo "blockdev test failed - disk has I/O errors"
+	    IO_ERROR=1
+	  fi
+	  
+	  if [ $IO_ERROR -eq 1 ]; then
+	    echo "I/O errors detected - power cycling drive..."
+	    python3 /home/trick/hddrescue/power_cycle_drive.py
+	  else
+	    echo "No I/O errors detected - skipping power cycle"
+	  fi
+  else
+	  echo "$(date) ${START}G: great success" >> /root/myfastest.log
+  fi
+  
+  # Copy rescue.log to /tmp after each iteration
+  cp rescue.log /tmp/rescue.log
+  
+  sleep 5
+done
+
+echo "=== First pass complete - checking what we got ==="
+ddrescuelog rescue.log
