@@ -31,7 +31,7 @@ fi
 
 for START in $(seq $START_FROM 10 1990); do
   echo "=== Trying ${START}G to $((START+10))G ==="
-  timeout 120 ddrescue -f -n -i ${START}G -s 10G /dev/sdb /dev/sdc rescue.log
+  timeout 240 ddrescue -f -n -i ${START}G -s 10G /dev/sdb /dev/sdc rescue.log
   EXIT_CODE=$?
 
   # Exit code 124 = timeout was hit
