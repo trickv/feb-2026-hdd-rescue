@@ -80,8 +80,10 @@ for START in $(seq $START_FROM 1 1999); do
 	  else
 	    echo "No I/O errors detected - skipping power cycle"
 	  fi
-  else
+  elif [ $EXIT_CODE -eq 0 ]; then
 	  echo "$(date) ${START}G: great success (rescued: $RESCUED, avg rate: $AVG_RATE)" >> /root/mypass2.log
+  else
+	  echo "$(date) ${START}G: error exit code $EXIT_CODE (rescued: $RESCUED, avg rate: $AVG_RATE)" >> /root/mypass2.log
   fi
   
   # Copy rescue.log to /tmp after each iteration
