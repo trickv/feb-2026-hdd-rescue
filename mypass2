@@ -55,33 +55,35 @@ for START in $(seq $START_FROM 1 1999); do
     AVG_RATE="unknown"
   fi
 
-  # Exit code 124 = timeout was hit
+  # Always check I/O status regardless of exit code
+  echo "Checking disk I/O status..."
+  
+  # Test if disk is responding with dd and blockdev
+  IO_ERROR=0
+  
+  # Test 1: Try to read 4K from start of current chunk
+  SKIP_BLOCKS=$((START * 1024 * 1024 * 1024 / 4096))
+  if ! dd if=/dev/sdb bs=4096 count=1 skip=$SKIP_BLOCKS of=/dev/null 2>/dev/null; then
+    echo "dd test failed at ${START}G - disk has I/O errors"
+    IO_ERROR=1
+  fi
+  
+  # Test 2: Try to get disk size
+  if ! blockdev --getsize64 /dev/sdb >/dev/null 2>&1; then
+    echo "blockdev test failed - disk has I/O errors"
+    IO_ERROR=1
+  fi
+  
+  if [ $IO_ERROR -eq 1 ]; then
+    echo "I/O errors detected - power cycling drive..."
+    python3 /home/trick/hddrescue/power_cycle_drive.py
+  else
+    echo "No I/O errors detected"
+  fi
+  
+  # Log based on exit code
   if [ $EXIT_CODE -eq 124 ]; then
 	  echo "$(date) ${START}G: hit timeout (rescued: $RESCUED, avg rate: $AVG_RATE)" >> /root/mypass2.log
-	  echo "Timeout hit - checking if disk has I/O errors..."
-	  
-	  # Test if disk is responding with dd and blockdev
-	  IO_ERROR=0
-	  
-	  # Test 1: Try to read 4K from start of current chunk
-	  SKIP_BLOCKS=$((START * 1024 * 1024 * 1024 / 4096))
-	  if ! dd if=/dev/sdb bs=4096 count=1 skip=$SKIP_BLOCKS of=/dev/null 2>/dev/null; then
-	    echo "dd test failed at ${START}G - disk has I/O errors"
-	    IO_ERROR=1
-	  fi
-	  
-	  # Test 2: Try to get disk size
-	  if ! blockdev --getsize64 /dev/sdb >/dev/null 2>&1; then
-	    echo "blockdev test failed - disk has I/O errors"
-	    IO_ERROR=1
-	  fi
-	  
-	  if [ $IO_ERROR -eq 1 ]; then
-	    echo "I/O errors detected - power cycling drive..."
-	    python3 /home/trick/hddrescue/power_cycle_drive.py
-	  else
-	    echo "No I/O errors detected - skipping power cycle"
-	  fi
   elif [ $EXIT_CODE -eq 0 ]; then
 	  echo "$(date) ${START}G: great success (rescued: $RESCUED, avg rate: $AVG_RATE)" >> /root/mypass2.log
   else
