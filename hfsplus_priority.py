@@ -2,11 +2,15 @@
 """
 Parse HFS+ allocation file to create a prioritized ddrescue recovery plan.
 Cross-references with existing ddrescue mapfile to find unrescued used blocks.
+
+Handles the case where HFS+ is on a partition (e.g., /dev/sdb2) but ddrescue
+is operating on the full disk (/dev/sdb).
 """
 
 import struct
 import sys
 import os
+import subprocess
 from pathlib import Path
 from typing import List, Tuple, Optional
 
@@ -19,11 +23,42 @@ CYAN = '\033[96m'
 RESET = '\033[0m'
 
 
-def read_volume_header(device: str) -> dict:
+def get_partition_offset(partition: str) -> int:
+    """Get the byte offset of a partition on its parent disk."""
+    # Try using sysfs first
+    # e.g., /dev/sdb2 -> /sys/class/block/sdb2/start
+    part_name = os.path.basename(partition)
+    sysfs_path = f"/sys/class/block/{part_name}/start"
+
+    if os.path.exists(sysfs_path):
+        with open(sysfs_path, 'r') as f:
+            start_sector = int(f.read().strip())
+            # Assume 512-byte sectors (standard)
+            return start_sector * 512
+
+    # Fallback: try fdisk
+    try:
+        result = subprocess.run(
+            ['fdisk', '-l', '-o', 'Device,Start', partition.rstrip('0123456789')],
+            capture_output=True, text=True
+        )
+        for line in result.stdout.split('\n'):
+            if partition in line:
+                parts = line.split()
+                if len(parts) >= 2:
+                    start_sector = int(parts[1])
+                    return start_sector * 512
+    except Exception:
+        pass
+
+    raise ValueError(f"Could not determine partition offset for {partition}")
+
+
+def read_volume_header(device: str, partition_offset: int = 0) -> dict:
     """Read HFS+ volume header from device."""
     with open(device, 'rb') as f:
-        # Volume header is at offset 1024
-        f.seek(1024)
+        # Volume header is at offset 1024 from partition start
+        f.seek(partition_offset + 1024)
         header_data = f.read(512)
 
     # Parse key fields (all big-endian)
@@ -66,7 +101,7 @@ def read_volume_header(device: str) -> dict:
     }
 
 
-def read_allocation_bitmap(device: str, header: dict) -> bytes:
+def read_allocation_bitmap(device: str, header: dict, partition_offset: int = 0) -> bytes:
     """Read the allocation bitmap from the device."""
     block_size = header['block_size']
     extents = header['alloc_extents']
@@ -74,7 +109,8 @@ def read_allocation_bitmap(device: str, header: dict) -> bytes:
     bitmap_data = b''
     with open(device, 'rb') as f:
         for start_block, block_count in extents:
-            offset = start_block * block_size
+            # Add partition offset to get absolute disk position
+            offset = partition_offset + (start_block * block_size)
             size = block_count * block_size
             f.seek(offset)
             bitmap_data += f.read(size)
@@ -100,8 +136,11 @@ def get_used_blocks(bitmap: bytes, total_blocks: int) -> List[int]:
     return used_blocks
 
 
-def blocks_to_byte_ranges(blocks: List[int], block_size: int) -> List[Tuple[int, int]]:
-    """Convert block numbers to contiguous byte ranges (start, size)."""
+def blocks_to_byte_ranges(blocks: List[int], block_size: int, partition_offset: int = 0) -> List[Tuple[int, int]]:
+    """Convert block numbers to contiguous byte ranges (start, size).
+
+    Adds partition_offset so ranges are relative to full disk, matching ddrescue mapfile.
+    """
     if not blocks:
         return []
 
@@ -117,14 +156,15 @@ def blocks_to_byte_ranges(blocks: List[int], block_size: int) -> List[Tuple[int,
             range_end = block
         else:
             # Gap - save current range and start new one
-            start_byte = range_start * block_size
+            # Add partition offset to get absolute disk position
+            start_byte = partition_offset + (range_start * block_size)
             size_bytes = (range_end - range_start + 1) * block_size
             ranges.append((start_byte, size_bytes))
             range_start = block
             range_end = block
 
     # Don't forget the last range
-    start_byte = range_start * block_size
+    start_byte = partition_offset + (range_start * block_size)
     size_bytes = (range_end - range_start + 1) * block_size
     ranges.append((start_byte, size_bytes))
 
@@ -191,9 +231,11 @@ def main():
         description='Generate ddrescue commands for unrescued HFS+ used blocks'
     )
     parser.add_argument('--source', default='/dev/sdb',
-                       help='Source device (default: /dev/sdb)')
+                       help='Source disk device (default: /dev/sdb)')
     parser.add_argument('--target', default='/dev/sdc',
-                       help='Target device (default: /dev/sdc)')
+                       help='Target disk device (default: /dev/sdc)')
+    parser.add_argument('--partition', default='/dev/sdb2',
+                       help='HFS+ partition to analyze (default: /dev/sdb2)')
     parser.add_argument('--mapfile', default='rescue.log',
                        help='Existing ddrescue mapfile (default: rescue.log)')
     parser.add_argument('--output', default='priority_rescue.sh',
@@ -205,10 +247,21 @@ def main():
 
     args = parser.parse_args()
 
-    # Read from target device (the recovered copy) for filesystem metadata
-    print(f"{CYAN}Reading HFS+ volume header from {args.target}...{RESET}")
+    # Get partition offset
+    print(f"{CYAN}Determining partition offset for {args.partition}...{RESET}")
     try:
-        header = read_volume_header(args.target)
+        partition_offset = get_partition_offset(args.partition)
+        print(f"  Partition starts at byte {partition_offset:,} ({format_size(partition_offset)})")
+    except Exception as e:
+        print(f"{RED}Error getting partition offset: {e}{RESET}")
+        sys.exit(1)
+
+    # Read from target device (the recovered copy) for filesystem metadata
+    # Use partition offset since we're reading from full disk device
+    target_disk = args.target.rstrip('0123456789')  # /dev/sdc2 -> /dev/sdc
+    print(f"{CYAN}Reading HFS+ volume header from {target_disk} at offset {partition_offset}...{RESET}")
+    try:
+        header = read_volume_header(target_disk, partition_offset)
     except Exception as e:
         print(f"{RED}Error reading volume header: {e}{RESET}")
         sys.exit(1)
@@ -225,7 +278,7 @@ def main():
 
     print(f"\n{CYAN}Reading allocation bitmap...{RESET}")
     try:
-        bitmap = read_allocation_bitmap(args.target, header)
+        bitmap = read_allocation_bitmap(target_disk, header, partition_offset)
         print(f"  Bitmap size: {format_size(len(bitmap))}")
     except Exception as e:
         print(f"{RED}Error reading allocation bitmap: {e}{RESET}")
@@ -235,9 +288,12 @@ def main():
     used_blocks = get_used_blocks(bitmap, header['total_blocks'])
     print(f"  Found {len(used_blocks):,} used blocks")
 
-    print(f"\n{CYAN}Converting to byte ranges...{RESET}")
-    used_ranges = blocks_to_byte_ranges(used_blocks, header['block_size'])
+    print(f"\n{CYAN}Converting to byte ranges (with partition offset)...{RESET}")
+    used_ranges = blocks_to_byte_ranges(used_blocks, header['block_size'], partition_offset)
     print(f"  {len(used_ranges):,} contiguous ranges")
+    if used_ranges:
+        print(f"  First range starts at: {format_size(used_ranges[0][0])}")
+        print(f"  Last range ends at: {format_size(used_ranges[-1][0] + used_ranges[-1][1])}")
 
     print(f"\n{CYAN}Parsing existing mapfile: {args.mapfile}...{RESET}")
     try:
