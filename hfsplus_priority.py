@@ -119,9 +119,17 @@ def read_allocation_bitmap(device: str, header: dict, partition_offset: int = 0)
     return bitmap_data[:header['alloc_logical_size']]
 
 
-def get_used_blocks(bitmap: bytes, total_blocks: int) -> List[int]:
-    """Parse bitmap and return list of used block numbers."""
-    used_blocks = []
+def scan_bitmap_for_ranges(bitmap: bytes, total_blocks: int, block_size: int, partition_offset: int = 0) -> List[Tuple[int, int]]:
+    """
+    Scan bitmap directly for contiguous runs of used blocks and convert to byte ranges.
+
+    Memory efficient: doesn't create intermediate list of all block numbers.
+    Returns list of (start_byte, size_bytes) tuples with partition offset applied.
+    """
+    ranges = []
+
+    in_range = False
+    range_start_block = 0
 
     for block_num in range(total_blocks):
         byte_index = block_num // 8
@@ -130,43 +138,27 @@ def get_used_blocks(bitmap: bytes, total_blocks: int) -> List[int]:
         if byte_index >= len(bitmap):
             break
 
-        if (bitmap[byte_index] >> bit_index) & 1:
-            used_blocks.append(block_num)
+        is_used = (bitmap[byte_index] >> bit_index) & 1
 
-    return used_blocks
-
-
-def blocks_to_byte_ranges(blocks: List[int], block_size: int, partition_offset: int = 0) -> List[Tuple[int, int]]:
-    """Convert block numbers to contiguous byte ranges (start, size).
-
-    Adds partition_offset so ranges are relative to full disk, matching ddrescue mapfile.
-    """
-    if not blocks:
-        return []
-
-    ranges = []
-    blocks = sorted(blocks)
-
-    range_start = blocks[0]
-    range_end = blocks[0]
-
-    for block in blocks[1:]:
-        if block == range_end + 1:
-            # Contiguous
-            range_end = block
+        if is_used:
+            if not in_range:
+                # Start a new range
+                range_start_block = block_num
+                in_range = True
+            # else: continue current range
         else:
-            # Gap - save current range and start new one
-            # Add partition offset to get absolute disk position
-            start_byte = partition_offset + (range_start * block_size)
-            size_bytes = (range_end - range_start + 1) * block_size
-            ranges.append((start_byte, size_bytes))
-            range_start = block
-            range_end = block
+            if in_range:
+                # End current range
+                start_byte = partition_offset + (range_start_block * block_size)
+                size_bytes = (block_num - range_start_block) * block_size
+                ranges.append((start_byte, size_bytes))
+                in_range = False
 
-    # Don't forget the last range
-    start_byte = partition_offset + (range_start * block_size)
-    size_bytes = (range_end - range_start + 1) * block_size
-    ranges.append((start_byte, size_bytes))
+    # Don't forget final range if we ended while in a range
+    if in_range:
+        start_byte = partition_offset + (range_start_block * block_size)
+        size_bytes = (total_blocks - range_start_block) * block_size
+        ranges.append((start_byte, size_bytes))
 
     return ranges
 
@@ -284,13 +276,9 @@ def main():
         print(f"{RED}Error reading allocation bitmap: {e}{RESET}")
         sys.exit(1)
 
-    print(f"\n{CYAN}Parsing used blocks...{RESET}")
-    used_blocks = get_used_blocks(bitmap, header['total_blocks'])
-    print(f"  Found {len(used_blocks):,} used blocks")
-
-    print(f"\n{CYAN}Converting to byte ranges (with partition offset)...{RESET}")
-    used_ranges = blocks_to_byte_ranges(used_blocks, header['block_size'], partition_offset)
-    print(f"  {len(used_ranges):,} contiguous ranges")
+    print(f"\n{CYAN}Scanning bitmap for used block ranges (memory efficient)...{RESET}")
+    used_ranges = scan_bitmap_for_ranges(bitmap, header['total_blocks'], header['block_size'], partition_offset)
+    print(f"  Found {len(used_ranges):,} contiguous ranges")
     if used_ranges:
         print(f"  First range starts at: {format_size(used_ranges[0][0])}")
         print(f"  Last range ends at: {format_size(used_ranges[-1][0] + used_ranges[-1][1])}")
