@@ -11,8 +11,24 @@ import struct
 import sys
 import os
 import subprocess
+import json
 from pathlib import Path
 from typing import List, Tuple, Optional
+
+try:
+    import paho.mqtt.client as mqtt
+    MQTT_AVAILABLE = True
+except ImportError:
+    MQTT_AVAILABLE = False
+
+
+# MQTT Configuration
+MQTT_HOST = "litecoin"
+MQTT_PORT = 1883
+MQTT_USER = "x"
+MQTT_PASS = "x"
+MQTT_BASE_TOPIC = "hddrescue"
+MQTT_DISCOVERY_PREFIX = "homeassistant"
 
 
 # ANSI colors
@@ -216,6 +232,102 @@ def format_size(bytes_val: int) -> str:
     return f"{bytes_val:.2f} PB"
 
 
+def publish_mqtt_metrics(total_used_bytes: int, total_rescued_bytes: int,
+                         still_needed_bytes: int, ranges_to_process: int):
+    """Publish recovery metrics to MQTT with Home Assistant discovery."""
+    if not MQTT_AVAILABLE:
+        print(f"{YELLOW}MQTT not available (pip install paho-mqtt){RESET}")
+        return False
+
+    try:
+        client = mqtt.Client(client_id="hddrescue_priority")
+        client.username_pw_set(MQTT_USER, MQTT_PASS)
+        client.connect(MQTT_HOST, MQTT_PORT, 60)
+
+        # Calculate percentage
+        rescue_pct = 100 * total_rescued_bytes / total_used_bytes if total_used_bytes > 0 else 0
+
+        # Define sensors for Home Assistant discovery
+        sensors = [
+            {
+                "id": "total_used",
+                "name": "HDD Rescue Total Used",
+                "value": total_used_bytes,
+                "unit": "B",
+                "device_class": "data_size",
+                "icon": "mdi:harddisk",
+            },
+            {
+                "id": "rescued",
+                "name": "HDD Rescue Rescued",
+                "value": total_rescued_bytes,
+                "unit": "B",
+                "device_class": "data_size",
+                "icon": "mdi:check-circle",
+            },
+            {
+                "id": "still_needed",
+                "name": "HDD Rescue Still Needed",
+                "value": still_needed_bytes,
+                "unit": "B",
+                "device_class": "data_size",
+                "icon": "mdi:alert-circle",
+            },
+            {
+                "id": "rescue_percent",
+                "name": "HDD Rescue Progress",
+                "value": round(rescue_pct, 2),
+                "unit": "%",
+                "icon": "mdi:percent",
+            },
+            {
+                "id": "ranges_remaining",
+                "name": "HDD Rescue Ranges Remaining",
+                "value": ranges_to_process,
+                "unit": "ranges",
+                "icon": "mdi:format-list-numbered",
+            },
+        ]
+
+        # Publish discovery configs and values
+        for sensor in sensors:
+            # Discovery topic
+            discovery_topic = f"{MQTT_DISCOVERY_PREFIX}/sensor/{MQTT_BASE_TOPIC}_{sensor['id']}/config"
+            state_topic = f"{MQTT_BASE_TOPIC}/{sensor['id']}"
+
+            # Discovery payload
+            discovery_payload = {
+                "name": sensor["name"],
+                "state_topic": state_topic,
+                "unique_id": f"hddrescue_{sensor['id']}",
+                "icon": sensor["icon"],
+                "unit_of_measurement": sensor["unit"],
+                "device": {
+                    "identifiers": ["hddrescue_recovery"],
+                    "name": "HDD Rescue",
+                    "model": "ddrescue recovery",
+                    "manufacturer": "Custom",
+                },
+            }
+
+            if "device_class" in sensor:
+                discovery_payload["device_class"] = sensor["device_class"]
+
+            # Publish discovery config (retained)
+            client.publish(discovery_topic, json.dumps(discovery_payload), retain=True)
+
+            # Publish state value
+            client.publish(state_topic, sensor["value"], retain=True)
+
+        client.disconnect()
+        print(f"{GREEN}Published metrics to MQTT{RESET}")
+        return True
+
+    except Exception as e:
+        print(f"{RED}MQTT publish failed: {e}{RESET}")
+        return False
+
+
 def main():
     import argparse
 
@@ -236,6 +348,8 @@ def main():
                        help='Minimum range size in bytes (default: 1MB)')
     parser.add_argument('--analyze-only', action='store_true',
                        help='Only analyze, do not generate script')
+    parser.add_argument('--mqtt', action='store_true',
+                       help='Publish metrics to MQTT for Home Assistant')
 
     args = parser.parse_args()
 
@@ -308,11 +422,22 @@ def main():
             if unrescued_bytes >= args.min_size:
                 unrescued_ranges.append((start, size, rescued, unrescued_bytes))
 
+    still_needed_bytes = total_used_bytes - total_rescued_bytes
+
     print(f"\n{GREEN}Summary:{RESET}")
     print(f"  Total used space: {format_size(total_used_bytes)}")
     print(f"  Already rescued: {format_size(total_rescued_bytes)} ({100*total_rescued_bytes/total_used_bytes:.1f}%)")
-    print(f"  Still needed: {format_size(total_used_bytes - total_rescued_bytes)} ({100*(total_used_bytes - total_rescued_bytes)/total_used_bytes:.1f}%)")
+    print(f"  Still needed: {format_size(still_needed_bytes)} ({100*still_needed_bytes/total_used_bytes:.1f}%)")
     print(f"  Ranges to process: {len(unrescued_ranges)}")
+
+    # Publish to MQTT if requested
+    if args.mqtt:
+        publish_mqtt_metrics(
+            total_used_bytes=total_used_bytes,
+            total_rescued_bytes=total_rescued_bytes,
+            still_needed_bytes=still_needed_bytes,
+            ranges_to_process=len(unrescued_ranges)
+        )
 
     if args.analyze_only:
         print(f"\n{YELLOW}Analysis only mode - not generating script{RESET}")
