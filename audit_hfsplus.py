@@ -29,10 +29,11 @@ RESET = '\033[0m'
 class FileResult:
     path: str
     size: int
-    status: str  # 'ok', 'error', 'partial', 'unreadable'
+    status: str  # 'ok', 'error', 'partial', 'unreadable', 'corrupt'
     error_message: str = ""
     bytes_read: int = 0
     md5: str = ""
+    content_valid: Optional[bool] = None  # None = not checked, True/False = validated
 
 
 @dataclass
@@ -47,12 +48,14 @@ class AuditReport:
     files_error: int = 0
     files_partial: int = 0
     files_unreadable: int = 0
+    files_corrupt: int = 0
 
     bytes_ok: int = 0
     bytes_error: int = 0
 
     errors: List[FileResult] = field(default_factory=list)
     partial: List[FileResult] = field(default_factory=list)
+    corrupt: List[FileResult] = field(default_factory=list)
 
     # By extension
     by_extension: Dict[str, Dict] = field(default_factory=dict)
@@ -65,6 +68,185 @@ def format_size(bytes_val: int) -> str:
             return f"{bytes_val:.2f} {unit}"
         bytes_val /= 1024.0
     return f"{bytes_val:.2f} PB"
+
+
+# Map of extensions to content validators
+CONTENT_VALIDATORS = {}
+
+
+def register_validator(*extensions):
+    """Decorator to register a content validator for file extensions."""
+    def decorator(func):
+        for ext in extensions:
+            CONTENT_VALIDATORS[ext] = func
+        return func
+    return decorator
+
+
+@register_validator('.jpg', '.jpeg')
+def validate_jpeg(filepath: str) -> Tuple[bool, str]:
+    """Validate JPEG file by decoding it."""
+    try:
+        from PIL import Image
+        with Image.open(filepath) as img:
+            img.load()  # Force full decode
+            return True, f"valid JPEG {img.size[0]}x{img.size[1]}"
+    except ImportError:
+        return True, "Pillow not installed, skipping JPEG validation"
+    except Exception as e:
+        return False, f"corrupt JPEG: {e}"
+
+
+@register_validator('.png')
+def validate_png(filepath: str) -> Tuple[bool, str]:
+    """Validate PNG file by decoding it."""
+    try:
+        from PIL import Image
+        with Image.open(filepath) as img:
+            img.load()
+            return True, f"valid PNG {img.size[0]}x{img.size[1]}"
+    except ImportError:
+        return True, "Pillow not installed, skipping PNG validation"
+    except Exception as e:
+        return False, f"corrupt PNG: {e}"
+
+
+@register_validator('.tiff', '.tif')
+def validate_tiff(filepath: str) -> Tuple[bool, str]:
+    """Validate TIFF file by decoding it."""
+    try:
+        from PIL import Image
+        with Image.open(filepath) as img:
+            img.load()
+            return True, f"valid TIFF {img.size[0]}x{img.size[1]}"
+    except ImportError:
+        return True, "Pillow not installed, skipping TIFF validation"
+    except Exception as e:
+        return False, f"corrupt TIFF: {e}"
+
+
+@register_validator('.gif')
+def validate_gif(filepath: str) -> Tuple[bool, str]:
+    """Validate GIF file by decoding it."""
+    try:
+        from PIL import Image
+        with Image.open(filepath) as img:
+            img.load()
+            return True, f"valid GIF {img.size[0]}x{img.size[1]}, {img.n_frames} frame(s)"
+    except ImportError:
+        return True, "Pillow not installed, skipping GIF validation"
+    except Exception as e:
+        return False, f"corrupt GIF: {e}"
+
+
+@register_validator('.bmp')
+def validate_bmp(filepath: str) -> Tuple[bool, str]:
+    """Validate BMP file by decoding it."""
+    try:
+        from PIL import Image
+        with Image.open(filepath) as img:
+            img.load()
+            return True, f"valid BMP {img.size[0]}x{img.size[1]}"
+    except ImportError:
+        return True, "Pillow not installed, skipping BMP validation"
+    except Exception as e:
+        return False, f"corrupt BMP: {e}"
+
+
+@register_validator('.pdf')
+def validate_pdf(filepath: str) -> Tuple[bool, str]:
+    """Validate PDF by checking header and basic structure."""
+    try:
+        with open(filepath, 'rb') as f:
+            header = f.read(1024)
+            if not header.startswith(b'%PDF'):
+                return False, "corrupt PDF: missing %PDF header"
+            # Check for EOF marker
+            f.seek(-1024, 2)
+            tail = f.read()
+            if b'%%EOF' not in tail:
+                return False, "corrupt PDF: missing %%EOF marker"
+            return True, "valid PDF (header/footer check)"
+    except Exception as e:
+        return False, f"corrupt PDF: {e}"
+
+
+@register_validator('.zip', '.jar')
+def validate_zip(filepath: str) -> Tuple[bool, str]:
+    """Validate ZIP archive by reading its directory."""
+    try:
+        import zipfile
+        with zipfile.ZipFile(filepath, 'r') as zf:
+            bad = zf.testzip()
+            if bad:
+                return False, f"corrupt ZIP: bad file in archive: {bad}"
+            return True, f"valid ZIP with {len(zf.namelist())} file(s)"
+    except Exception as e:
+        return False, f"corrupt ZIP: {e}"
+
+
+@register_validator('.sqlite', '.db', '.sqlite3')
+def validate_sqlite(filepath: str) -> Tuple[bool, str]:
+    """Validate SQLite database with integrity check."""
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{filepath}?mode=ro", uri=True)
+        cursor = conn.execute("PRAGMA integrity_check")
+        result = cursor.fetchone()[0]
+        conn.close()
+        if result == 'ok':
+            return True, "valid SQLite database"
+        else:
+            return False, f"corrupt SQLite: {result}"
+    except Exception as e:
+        return False, f"corrupt SQLite: {e}"
+
+
+@register_validator('.mp4', '.mov', '.m4v', '.m4a', '.mp3', '.avi', '.mkv', '.flv', '.wmv', '.wav')
+def validate_media(filepath: str) -> Tuple[bool, str]:
+    """Validate media file using ffprobe."""
+    try:
+        result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries',
+             'format=duration,format_name', '-of', 'json', filepath],
+            capture_output=True, text=True, timeout=30
+        )
+        if result.returncode != 0:
+            stderr = result.stderr.strip()
+            return False, f"corrupt media: {stderr[:200]}"
+        info = json.loads(result.stdout)
+        fmt = info.get('format', {})
+        fmt_name = fmt.get('format_name', 'unknown')
+        duration = fmt.get('duration', 'unknown')
+        return True, f"valid media ({fmt_name}, {duration}s)"
+    except FileNotFoundError:
+        return True, "ffprobe not installed, skipping media validation"
+    except subprocess.TimeoutExpired:
+        return False, "corrupt media: ffprobe timed out"
+    except Exception as e:
+        return False, f"corrupt media: {e}"
+
+
+@register_validator('.plist', '.xml')
+def validate_xml(filepath: str) -> Tuple[bool, str]:
+    """Validate XML file by parsing it."""
+    try:
+        import xml.etree.ElementTree as ET
+        ET.parse(filepath)
+        return True, "valid XML"
+    except ET.ParseError as e:
+        return False, f"corrupt XML: {e}"
+    except Exception as e:
+        return False, f"corrupt XML: {e}"
+
+
+def validate_file_content(filepath: str) -> Optional[Tuple[bool, str]]:
+    """Validate file content based on extension. Returns None if no validator exists."""
+    ext = os.path.splitext(filepath)[1].lower()
+    validator = CONTENT_VALIDATORS.get(ext)
+    if validator:
+        return validator(filepath)
+    return None
 
 
 def test_file_readability(filepath: str, compute_hash: bool = False) -> FileResult:
@@ -137,6 +319,7 @@ def get_extension(filepath: str) -> str:
 
 
 def walk_and_audit(mount_point: str, compute_hashes: bool = False,
+                   validate_content: bool = False,
                    progress_interval: int = 100) -> AuditReport:
     """Walk filesystem and audit all files."""
     report = AuditReport(
@@ -148,6 +331,10 @@ def walk_and_audit(mount_point: str, compute_hashes: bool = False,
 
     print(f"\n{CYAN}Walking filesystem: {mount_point}{RESET}")
     print(f"Computing MD5 hashes: {'yes' if compute_hashes else 'no'}")
+    print(f"Content validation: {'yes' if validate_content else 'no'}")
+    if validate_content:
+        supported = sorted(CONTENT_VALIDATORS.keys())
+        print(f"Supported types: {', '.join(supported)}")
     print()
 
     for root, dirs, files in os.walk(mount_point):
@@ -167,11 +354,21 @@ def walk_and_audit(mount_point: str, compute_hashes: bool = False,
             report.total_files += 1
             report.total_bytes += result.size
 
+            # Content validation for readable files
+            if validate_content and result.status == 'ok' and result.size > 0:
+                validation = validate_file_content(filepath)
+                if validation is not None:
+                    is_valid, message = validation
+                    result.content_valid = is_valid
+                    if not is_valid:
+                        result.status = 'corrupt'
+                        result.error_message = message
+
             # Track by extension
             ext = get_extension(filename)
             if ext not in report.by_extension:
                 report.by_extension[ext] = {
-                    'count': 0, 'ok': 0, 'error': 0,
+                    'count': 0, 'ok': 0, 'error': 0, 'corrupt': 0,
                     'bytes': 0, 'bytes_ok': 0
                 }
             report.by_extension[ext]['count'] += 1
@@ -182,6 +379,11 @@ def walk_and_audit(mount_point: str, compute_hashes: bool = False,
                 report.bytes_ok += result.size
                 report.by_extension[ext]['ok'] += 1
                 report.by_extension[ext]['bytes_ok'] += result.size
+            elif result.status == 'corrupt':
+                report.files_corrupt += 1
+                report.bytes_error += result.size
+                report.corrupt.append(result)
+                report.by_extension[ext]['corrupt'] = report.by_extension[ext].get('corrupt', 0) + 1
             elif result.status == 'partial':
                 report.files_partial += 1
                 report.bytes_error += (result.size - result.bytes_read)
@@ -255,6 +457,10 @@ def print_report(report: AuditReport):
         error_pct = 100 * report.files_error / report.total_files
         print(f"{RED}Files Error:{RESET}      {report.files_error:,} ({error_pct:.1f}%)")
 
+    if report.files_corrupt:
+        corrupt_pct = 100 * report.files_corrupt / report.total_files
+        print(f"{MAGENTA}Files Corrupt:{RESET}    {report.files_corrupt:,} ({corrupt_pct:.1f}%)")
+
     if report.files_unreadable:
         unread_pct = 100 * report.files_unreadable / report.total_files
         print(f"{RED}Files Unreadable:{RESET} {report.files_unreadable:,} ({unread_pct:.1f}%)")
@@ -295,6 +501,14 @@ def print_report(report: AuditReport):
             print(f"  {YELLOW}[PARTIAL]{RESET} {result.path}")
             print(f"           {format_size(result.bytes_read)}/{format_size(result.size)} ({pct:.1f}%) - {result.error_message}")
 
+    if report.corrupt:
+        print(f"\n{CYAN}--- Corrupt Files (readable but invalid content, first 50) ---{RESET}")
+        for result in report.corrupt[:50]:
+            print(f"  {MAGENTA}[CORRUPT]{RESET} {result.path} ({format_size(result.size)})")
+            print(f"           {result.error_message}")
+        if len(report.corrupt) > 50:
+            print(f"  ... and {len(report.corrupt) - 50} more")
+
     print(f"\n{'='*70}")
 
 
@@ -312,6 +526,7 @@ def save_report(report: AuditReport, output_file: str):
             'files_error': report.files_error,
             'files_partial': report.files_partial,
             'files_unreadable': report.files_unreadable,
+            'files_corrupt': report.files_corrupt,
             'bytes_ok': report.bytes_ok,
             'bytes_error': report.bytes_error,
             'recovery_percentage': 100 * report.bytes_ok / report.total_bytes if report.total_bytes else 0,
@@ -319,6 +534,7 @@ def save_report(report: AuditReport, output_file: str):
         'by_extension': report.by_extension,
         'errors': [asdict(e) for e in report.errors],
         'partial': [asdict(p) for p in report.partial],
+        'corrupt': [asdict(c) for c in report.corrupt],
     }
 
     with open(output_file, 'w') as f:
@@ -350,7 +566,11 @@ def generate_owner_report(report: AuditReport, output_file: str):
         problem_files = report.files_error + report.files_partial + report.files_unreadable
         if problem_files:
             problem_pct = 100 * problem_files / report.total_files
-            f.write(f"Files with issues: {problem_files:,} ({problem_pct:.1f}%)\n")
+            f.write(f"Files with I/O issues: {problem_files:,} ({problem_pct:.1f}%)\n")
+
+        if report.files_corrupt:
+            corrupt_pct = 100 * report.files_corrupt / report.total_files
+            f.write(f"Files readable but corrupt content: {report.files_corrupt:,} ({corrupt_pct:.1f}%)\n")
 
         bytes_ok_pct = 100 * report.bytes_ok / report.total_bytes if report.total_bytes else 0
         f.write(f"\nData recovered: {format_size(report.bytes_ok)} ({bytes_ok_pct:.1f}%)\n")
@@ -358,16 +578,23 @@ def generate_owner_report(report: AuditReport, output_file: str):
         if report.bytes_error:
             f.write(f"Data lost/unrecoverable: {format_size(report.bytes_error)}\n")
 
-        if report.errors or report.partial:
+        if report.errors or report.partial or report.corrupt:
             f.write("\n" + "-" * 40 + "\n")
             f.write("FILES WITH PROBLEMS\n")
             f.write("-" * 40 + "\n\n")
 
-            all_problems = report.errors + report.partial
+            all_problems = report.errors + report.partial + report.corrupt
             all_problems.sort(key=lambda x: x.path)
 
             for result in all_problems:
-                status = "UNRECOVERABLE" if result.status in ('error', 'unreadable') else "PARTIAL"
+                if result.status in ('error', 'unreadable'):
+                    status = "UNRECOVERABLE"
+                elif result.status == 'partial':
+                    status = "PARTIAL"
+                elif result.status == 'corrupt':
+                    status = "CORRUPT"
+                else:
+                    status = "UNKNOWN"
                 f.write(f"[{status}] {result.path}\n")
                 if result.status == 'partial':
                     pct = 100 * result.bytes_read / result.size if result.size else 0
@@ -395,6 +622,8 @@ def main():
                        help='Run fsck in repair mode (use with caution!)')
     parser.add_argument('--hashes', action='store_true',
                        help='Compute MD5 hashes of all files (slower)')
+    parser.add_argument('--validate', action='store_true',
+                       help='Validate content of known file types (JPEG, PNG, PDF, ZIP, media, etc.)')
     parser.add_argument('--json', default='audit_report.json',
                        help='Output JSON report file (default: audit_report.json)')
     parser.add_argument('--report', default='recovery_report.txt',
@@ -426,7 +655,7 @@ def main():
 
     # Run the audit
     print(f"\n{CYAN}Starting filesystem audit...{RESET}")
-    report = walk_and_audit(args.mount_point, args.hashes)
+    report = walk_and_audit(args.mount_point, args.hashes, args.validate)
 
     # Print summary
     print_report(report)
