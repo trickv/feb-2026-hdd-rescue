@@ -624,6 +624,8 @@ def main():
                        help='Compute MD5 hashes of all files (slower)')
     parser.add_argument('--validate', action='store_true',
                        help='Validate content of known file types (JPEG, PNG, PDF, ZIP, media, etc.)')
+    parser.add_argument('--recheck', metavar='JSON_REPORT',
+                       help='Re-run only on failed/corrupt/partial files from a previous JSON report')
     parser.add_argument('--json', default='audit_report.json',
                        help='Output JSON report file (default: audit_report.json)')
     parser.add_argument('--report', default='recovery_report.txt',
@@ -653,9 +655,109 @@ def main():
         if returncode != 0:
             print(f"{YELLOW}Warning: fsck reported issues{RESET}")
 
-    # Run the audit
-    print(f"\n{CYAN}Starting filesystem audit...{RESET}")
-    report = walk_and_audit(args.mount_point, args.hashes, args.validate)
+    if args.recheck:
+        # Recheck mode: only re-test files from a previous report
+        print(f"\n{CYAN}Recheck mode: loading previous report {args.recheck}...{RESET}")
+        try:
+            with open(args.recheck, 'r') as f:
+                prev_report = json.load(f)
+        except Exception as e:
+            print(f"{RED}Error loading previous report: {e}{RESET}")
+            sys.exit(1)
+
+        # Collect all problem file paths from previous report
+        problem_files = []
+        for entry in prev_report.get('errors', []):
+            problem_files.append(entry['path'])
+        for entry in prev_report.get('partial', []):
+            problem_files.append(entry['path'])
+        for entry in prev_report.get('corrupt', []):
+            problem_files.append(entry['path'])
+
+        print(f"  Found {len(problem_files)} problem files to recheck")
+
+        report = AuditReport(
+            timestamp=datetime.now().isoformat(),
+            mount_point=args.mount_point
+        )
+
+        for i, relative_path in enumerate(problem_files):
+            filepath = os.path.join(args.mount_point, relative_path)
+
+            if (i + 1) % 100 == 0:
+                print(f"\r  Rechecked {i + 1}/{len(problem_files)} files...", end='', flush=True)
+
+            if not os.path.exists(filepath):
+                result = FileResult(
+                    path=relative_path,
+                    size=0,
+                    status='unreadable',
+                    error_message='File not found on recheck'
+                )
+            else:
+                result = test_file_readability(filepath, args.hashes)
+                result.path = relative_path
+
+                # Content validation for readable files
+                if args.validate and result.status == 'ok' and result.size > 0:
+                    validation = validate_file_content(filepath)
+                    if validation is not None:
+                        is_valid, message = validation
+                        result.content_valid = is_valid
+                        if not is_valid:
+                            result.status = 'corrupt'
+                            result.error_message = message
+
+            report.total_files += 1
+            report.total_bytes += result.size
+
+            ext = get_extension(relative_path)
+            if ext not in report.by_extension:
+                report.by_extension[ext] = {
+                    'count': 0, 'ok': 0, 'error': 0, 'corrupt': 0,
+                    'bytes': 0, 'bytes_ok': 0
+                }
+            report.by_extension[ext]['count'] += 1
+            report.by_extension[ext]['bytes'] += result.size
+
+            if result.status == 'ok':
+                report.files_ok += 1
+                report.bytes_ok += result.size
+                report.by_extension[ext]['ok'] += 1
+                report.by_extension[ext]['bytes_ok'] += result.size
+            elif result.status == 'corrupt':
+                report.files_corrupt += 1
+                report.bytes_error += result.size
+                report.corrupt.append(result)
+                report.by_extension[ext]['corrupt'] = report.by_extension[ext].get('corrupt', 0) + 1
+            elif result.status == 'partial':
+                report.files_partial += 1
+                report.bytes_error += (result.size - result.bytes_read)
+                report.bytes_ok += result.bytes_read
+                report.partial.append(result)
+                report.by_extension[ext]['error'] += 1
+            elif result.status == 'error':
+                report.files_error += 1
+                report.bytes_error += result.size
+                report.errors.append(result)
+                report.by_extension[ext]['error'] += 1
+            elif result.status == 'unreadable':
+                report.files_unreadable += 1
+                report.bytes_error += result.size
+                report.errors.append(result)
+                report.by_extension[ext]['error'] += 1
+
+        print(f"\r  Rechecked {len(problem_files)} files.      ")
+        print(f"\n{GREEN}Of {len(problem_files)} previously problematic files:{RESET}")
+        print(f"  {GREEN}Now OK:{RESET}          {report.files_ok}")
+        print(f"  {MAGENTA}Still corrupt:{RESET}   {report.files_corrupt}")
+        print(f"  {YELLOW}Still partial:{RESET}   {report.files_partial}")
+        print(f"  {RED}Still error:{RESET}     {report.files_error}")
+        print(f"  {RED}Still unreadable:{RESET} {report.files_unreadable}")
+    else:
+        # Full audit
+        print(f"\n{CYAN}Starting filesystem audit...{RESET}")
+        report = walk_and_audit(args.mount_point, args.hashes, args.validate)
 
     # Print summary
     print_report(report)
@@ -667,7 +769,7 @@ def main():
     # Exit code based on results
     if report.files_error or report.files_unreadable:
         sys.exit(1)
-    elif report.files_partial:
+    elif report.files_partial or report.files_corrupt:
         sys.exit(2)
     else:
         sys.exit(0)
