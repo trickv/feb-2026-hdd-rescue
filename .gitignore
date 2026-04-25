@@ -1,0 +1,7 @@
+env
+notes
+au
+*.json
+*.txt
+*.csv
+priority_rescue.sh.fragments15k

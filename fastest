@@ -1,6 +1,6 @@
 #!/bin/bash
 
-export HASS_LLAC="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJjNDI2NTZmNTcxOTc0MWNhYmIxYTAwOWMwZDVmOGIxMCIsImlhdCI6MTc2OTkyNDY1NywiZXhwIjoyMDg1Mjg0NjU3fQ.0Vqt-nmZNua_TRXOL2OVa2UC6kY0h0_atMPOgWr02LU"
+source "$(dirname "$0")/env"
 # Fast harvest - 10GB chunks, 2 minute timeout per chunk
 # At 100MB/s, 10GB takes ~100 seconds, so 120s timeout gives breathing room
 

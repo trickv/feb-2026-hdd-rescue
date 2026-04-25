@@ -1,0 +1,1 @@
+while true; do  time sudo /home/trick/.local/bin/uv run ./hfsplus_priority.py --partition /dev/sdb2 --source /dev/sdb --target /dev/sdc --analyze-only --mapfile /tmp/rescue.log --mqtt --min-size 1; sleep 1800; done

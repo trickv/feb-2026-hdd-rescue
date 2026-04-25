@@ -1,0 +1,1 @@
+while true; do sudo cp /root/rescue.log /tmp/; clear;python3 visualize.py  /tmp/rescue.log ; ddrescuelog -t /tmp/rescue.log;uv run ddrescue_mqtt.py /tmp/rescue.log >/dev/null;sleep 30; done
