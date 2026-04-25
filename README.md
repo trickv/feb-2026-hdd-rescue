@@ -2,7 +2,7 @@
 
 Scripts and tools used to recover data from a failing hard drive using [ddrescue](https://www.gnu.org/software/ddrescue/).
 
-Blog post: https://trick.vanstaveren.us/wp/?p=1045
+Blog post: https://trick.vanstaveren.us/wp/2026/02/21/recovering-a-failing-hfs-external-disk/
 
 ## What's here
 
